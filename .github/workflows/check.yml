@@ -1,0 +1,93 @@
+# Builds the extension inside a real Calagopus panel checkout on every push:
+# frontend typecheck, lint, format check and build, then cargo fmt, clippy and test for the backend crate.
+name: Check
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PANEL_REF: latest
+  SQLX_OFFLINE: "true"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Build against the panel
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the extension
+        uses: actions/checkout@v7
+        with:
+          path: extension
+
+      - name: Stage the extension into the panel
+        id: stage
+        run: bash extension/.github/scripts/stage-extension.sh
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: pnpm
+          cache-dependency-path: panel/frontend/pnpm-lock.yaml
+
+      # The staged extension is a new workspace package, so the lockfile has to change.
+      - name: Install frontend dependencies
+        working-directory: panel/frontend
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Typecheck
+        working-directory: panel/frontend
+        run: pnpm typecheck
+
+      - name: Lint and format check
+        working-directory: panel/frontend
+        env:
+          EXT_ID: ${{ steps.stage.outputs.id }}
+        run: |
+          pnpm exec oxlint "extensions/${EXT_ID}"
+          pnpm exec oxfmt --check "extensions/${EXT_ID}"
+
+      - name: Build the frontend
+        working-directory: panel/frontend
+        run: pnpm build
+
+      - name: Set up Rust
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+          rustflags: ""
+          cache-workspaces: panel -> target
+          cache-key: panel-${{ steps.stage.outputs.ref }}
+
+      # The panel embeds frontend/dist; a stand-in keeps it compiling if the frontend build failed.
+      - name: Check the backend crate
+        if: ${{ !cancelled() && steps.stage.outcome == 'success' }}
+        working-directory: panel
+        env:
+          CRATE: ${{ steps.stage.outputs.crate }}
+        run: |
+          [ -f frontend/dist/index.html ] || { mkdir -p frontend/dist && echo stand-in > frontend/dist/index.html; }
+          cargo fmt --check -p "${CRATE}"
+          cargo clippy -p "${CRATE}" --no-deps -- -D warnings
+          cargo test -p "${CRATE}"

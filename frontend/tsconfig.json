@@ -1,0 +1,21 @@
+{
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "moduleResolution": "bundler",
+    "module": "esnext",
+    "target": "esnext",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "paths": {
+      "@/*": ["../../calagopus-panel/frontend/src/*", "../../../frontend/src/*"]
+    },
+    "skipLibCheck": true,
+    "resolvePackageJsonExports": true
+  },
+  "include": [
+    "src",
+    "../../calagopus-panel/frontend/src/vite-env.d.ts",
+    "../../calagopus-panel/frontend/src/virtual.d.ts",
+    "../../../frontend/src/vite-env.d.ts"
+  ]
+}

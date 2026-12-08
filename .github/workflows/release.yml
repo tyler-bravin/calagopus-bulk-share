@@ -1,0 +1,114 @@
+# On a v* tag: packs the extension with the panel's own `panel-rs extensions export`, then creates a
+# GitHub release with <id>.c7s.zip and its .sha256, using the tag's CHANGELOG.md section as the notes.
+# The tag must match the version in backend/Cargo.toml (v1.2.3 for 1.2.3).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  PANEL_REF: latest
+  SQLX_OFFLINE: "true"
+  CARGO_INCREMENTAL: "0"
+  CARGO_TERM_COLOR: always
+  GH_TOKEN: ${{ github.token }}
+  TAG: ${{ github.ref_name }}
+
+jobs:
+  release:
+    name: Export and release ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the extension
+        uses: actions/checkout@v7
+        with:
+          path: extension
+
+      - name: Stage the extension into the panel
+        id: stage
+        run: bash extension/.github/scripts/stage-extension.sh
+
+      - name: Check the tag matches the crate version
+        env:
+          VERSION: ${{ steps.stage.outputs.version }}
+        run: |
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "::error::Tag ${TAG} does not match backend/Cargo.toml version ${VERSION} (expected v${VERSION})"
+            exit 1
+          fi
+
+      # calagopus/panel publishes a static Linux panel-rs on each release; fall back to building it.
+      - name: Get panel-rs
+        id: panel-rs
+        env:
+          PANEL_REF: ${{ steps.stage.outputs.ref }}
+        run: |
+          bin="${RUNNER_TEMP}/panel-rs"
+          url="https://github.com/calagopus/panel/releases/download/${PANEL_REF}/panel-rs-x86_64-linux"
+          if curl -fsSL --retry 3 --retry-delay 2 "${url}" -o "${bin}"; then
+            chmod +x "${bin}"
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+            echo "bin=${bin}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::No prebuilt panel-rs for ${PANEL_REF}; building it"
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+            echo "bin=${GITHUB_WORKSPACE}/panel/target/debug/panel-rs" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Rust
+        if: ${{ steps.panel-rs.outputs.prebuilt != 'true' }}
+        uses: actions-rust-lang/setup-rust-toolchain@v2
+        with:
+          toolchain: stable
+          rustflags: ""
+
+      - name: Build panel-rs
+        if: ${{ steps.panel-rs.outputs.prebuilt != 'true' }}
+        working-directory: panel
+        run: |
+          mkdir -p frontend/dist && echo stand-in > frontend/dist/index.html
+          cargo build -p panel-rs
+
+      # Without a terminal the export skips its interactive checks (check.yml covers those).
+      # panel-rs needs APP_ENCRYPTION_KEY to start, even for CLI commands.
+      - name: Export the extension
+        working-directory: panel
+        env:
+          APP_ENCRYPTION_KEY: export-only
+          PANEL_RS: ${{ steps.panel-rs.outputs.bin }}
+          PACKAGE: ${{ steps.stage.outputs.package }}
+          EXT_ID: ${{ steps.stage.outputs.id }}
+        run: |
+          "${PANEL_RS}" extensions export "${PACKAGE}"
+          "${PANEL_RS}" extensions inspect "exported-extensions/${EXT_ID}.c7s.zip"
+          cd exported-extensions
+          sha256sum "${EXT_ID}.c7s.zip" > "${EXT_ID}.c7s.zip.sha256"
+          cat "${EXT_ID}.c7s.zip.sha256"
+
+      - name: Create the release
+        env:
+          EXT_ID: ${{ steps.stage.outputs.id }}
+          VERSION: ${{ steps.stage.outputs.version }}
+        run: |
+          name=$(python3 -c 'import tomllib; print(tomllib.load(open("extension/Metadata.toml", "rb"))["name"])')
+          # Notes: the "## [VERSION]" section of CHANGELOG.md, without its heading.
+          awk -v v="${VERSION}" '
+            /^## \[/ { if (found) exit; if (index($0, "## [" v "]") == 1) { found = 1; next } }
+            found
+          ' extension/CHANGELOG.md > notes.md
+          [ -s notes.md ] || echo "Release ${TAG}" > notes.md
+          gh release create "${TAG}" \
+            "panel/exported-extensions/${EXT_ID}.c7s.zip" \
+            "panel/exported-extensions/${EXT_ID}.c7s.zip.sha256" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${name} ${VERSION}" \
+            --notes-file notes.md

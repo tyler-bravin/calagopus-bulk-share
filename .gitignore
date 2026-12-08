@@ -1,0 +1,20 @@
+# Rust
+target/
+Cargo.lock
+
+# Node
+node_modules/
+dist/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# Build output
+*.c7s.zip
+
+# Local dev workspace (dev-setup.ps1 and the files it generates)
+/dev-setup.ps1
+/Cargo.toml
+/.cargo/

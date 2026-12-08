@@ -1,0 +1,7 @@
+.tb-bulk-share td {
+  vertical-align: middle;
+}
+
+.tb-bulk-share__permissions {
+  margin-top: var(--mantine-spacing-lg);
+}
