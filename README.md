@@ -62,7 +62,7 @@ For every server in a batch the backend loads it the way the panel's own server 
 
 To build the zip yourself, zip the **contents** of this repository (not the folder):
 ```powershell
-tar -a -c -f dev_tylerbravin_bulkshare.c7s.zip Metadata.toml backend frontend
+tar.exe -a -c -f dev_tylerbravin_bulkshare.c7s.zip --exclude node_modules Metadata.toml backend frontend
 ```
 
 ---
