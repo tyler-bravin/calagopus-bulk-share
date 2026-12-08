@@ -5,3 +5,8 @@
 .tb-bulk-share__permissions {
   margin-top: var(--mantine-spacing-lg);
 }
+
+.tb-bulk-share__perm-list {
+  max-height: 260px;
+  overflow-y: auto;
+}

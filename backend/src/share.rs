@@ -349,9 +349,155 @@ mod remove {
     }
 }
 
+mod update {
+    use axum::http::StatusCode;
+    use serde::Deserialize;
+    use shared::{
+        ApiError, GetState,
+        models::{
+            UpdatableModel,
+            server::{Server, ServerActivityLogger},
+            server_subuser::{ServerSubuser, UpdateServerSubuserOptions},
+            user::{GetPermissionManager, GetUser, GetUserImpersonator},
+        },
+        response::{ApiResponse, ApiResponseResult},
+    };
+    use utoipa::ToSchema;
+
+    use super::{Outcome, Response, Target};
+
+    #[derive(ToSchema, Deserialize)]
+    pub struct Payload {
+        #[serde(flatten)]
+        target: Target,
+        /// Their new subuser permissions on every server. Replaces what they had.
+        permissions: Vec<compact_str::CompactString>,
+    }
+
+    #[utoipa::path(post, path = "/update", responses(
+        (status = OK, body = inline(Response)),
+        (status = BAD_REQUEST, body = ApiError),
+        (status = UNAUTHORIZED, body = ApiError),
+    ), request_body = inline(Payload))]
+    pub async fn route(
+        state: GetState,
+        permissions: GetPermissionManager,
+        user: GetUser,
+        user_impersonator: GetUserImpersonator,
+        ip: shared::GetIp,
+        shared::Payload(data): shared::Payload<Payload>,
+    ) -> ApiResponseResult {
+        let servers = match super::checked_servers(data.target.servers) {
+            Ok(servers) => servers,
+            Err(error) => {
+                return ApiResponse::error(&error)
+                    .with_status(StatusCode::BAD_REQUEST)
+                    .ok();
+            }
+        };
+        if shared::permissions::validate_server_permissions(&data.permissions, &()).is_err() {
+            return ApiResponse::error("permissions: unknown permission")
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
+        if data.target.user == user.uuid {
+            return ApiResponse::error("you can't change your own permissions")
+                .with_status(StatusCode::BAD_REQUEST)
+                .ok();
+        }
+
+        let mut results = Vec::with_capacity(servers.len());
+        for uuid in servers {
+            // The same checks as the panel's PATCH .../subusers/{subuser}.
+            let Some(server) =
+                Server::by_user_identifier(&state.database, &permissions, &uuid.to_string())
+                    .await?
+            else {
+                results.push(Outcome::failed(uuid, "server not found"));
+                continue;
+            };
+            let on_server = permissions.for_server(&server);
+
+            if let Some(reason) = server.unavailable_reason()
+                && !(server.suspended && permissions.has_admin_permission("servers.update").is_ok())
+            {
+                results.push(Outcome::failed(uuid, reason));
+                continue;
+            }
+            if on_server.has_server_permission("subusers.update").is_err() {
+                results.push(Outcome::failed(uuid, "you can't change subusers here"));
+                continue;
+            }
+            if let Some(missing) = on_server.missing_server_permission(&data.permissions) {
+                results.push(Outcome::failed(
+                    uuid,
+                    format!("you don't have {missing} here, so you can't give it"),
+                ));
+                continue;
+            }
+            let Some(mut subuser) = ServerSubuser::by_server_uuid_user_uuid(
+                &state.database,
+                server.uuid,
+                data.target.user,
+            )
+            .await?
+            else {
+                results.push(Outcome::failed(uuid, "not a subuser here"));
+                continue;
+            };
+            if let Some(own_ignored) = &server.subuser_ignored_files
+                && !subuser.ignored_files.ends_with(own_ignored)
+            {
+                results.push(Outcome::failed(
+                    uuid,
+                    "they can see files you can't, so you can't change them",
+                ));
+                continue;
+            }
+
+            subuser
+                .update(
+                    &state,
+                    UpdateServerSubuserOptions {
+                        permissions: Some(data.permissions.clone()),
+                        ignored_files: None,
+                    },
+                )
+                .await?;
+
+            ServerActivityLogger {
+                state: state.0.clone(),
+                server_uuid: server.uuid,
+                user_uuid: user.uuid,
+                impersonator_uuid: user_impersonator.as_ref().map(|i| i.uuid),
+                user_admin: user.admin,
+                user_owner: user.uuid == server.owner.uuid,
+                user_subuser: server.subuser_permissions.is_some(),
+                api_key_uuid: None,
+                ip: ip.0,
+            }
+            .log(
+                "server:subuser.update",
+                serde_json::json!({
+                    "username": subuser.user.username,
+                    "email": subuser.user.email,
+                    "permissions": subuser.permissions,
+                    "ignored_files": subuser.ignored_files,
+                    "via": "dev.tylerbravin.bulkshare",
+                }),
+            )
+            .await;
+            results.push(Outcome::ok(uuid));
+        }
+
+        ApiResponse::new_serialized(Response { results }).ok()
+    }
+}
+
 pub fn router(state: &State) -> OpenApiRouter<State> {
     OpenApiRouter::new()
         .routes(routes!(add::route))
+        .routes(routes!(update::route))
         .routes(routes!(remove::route))
         .with_state(state.clone())
 }

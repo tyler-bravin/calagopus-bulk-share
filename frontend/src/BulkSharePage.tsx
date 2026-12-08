@@ -1,6 +1,6 @@
-import { faCircleCheck, faCircleXmark, faPlus, faUserMinus } from '@fortawesome/free-solid-svg-icons';
+import { faCircleCheck, faCircleXmark, faPen, faPlus, faUserMinus } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
-import { Checkbox, Group, Select, Table, Text } from '@mantine/core';
+import { Checkbox, Code, Group, Popover, Select, Stack, Table, Text, UnstyledButton } from '@mantine/core';
 import { useDebouncedValue } from '@mantine/hooks';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useState } from 'react';
@@ -36,6 +36,7 @@ interface ServerEntry {
   owner: string;
   egg: string;
   can_add: boolean;
+  can_update: boolean;
   can_remove: boolean;
   unavailable: string | null;
   target_owns: boolean;
@@ -48,6 +49,8 @@ interface Outcome {
   error: string | null;
 }
 
+const plural = (n: number) => `${n} server${n === 1 ? '' : 's'}`;
+
 /** What can be done on a server for the chosen person, and why not. */
 function statusOf(server: ServerEntry): { label: string; color: string; selectable: boolean } {
   if (server.target_owns) return { label: 'Owner', color: 'gray', selectable: false };
@@ -57,7 +60,7 @@ function statusOf(server: ServerEntry): { label: string; color: string; selectab
     return {
       label: `Shared (${count} permission${count === 1 ? '' : 's'})`,
       color: 'green',
-      selectable: server.can_remove,
+      selectable: server.can_update || server.can_remove,
     };
   }
   return { label: 'Not shared', color: 'gray', selectable: server.can_add };
@@ -75,7 +78,7 @@ export default function BulkSharePage() {
   const [person, setPerson] = useState<Person | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [permissions, setPermissions] = useState<string[]>([]);
-  const [busy, setBusy] = useState<'add' | 'remove' | null>(null);
+  const [busy, setBusy] = useState<'add' | 'update' | 'remove' | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [results, setResults] = useState<Record<string, Outcome>>({});
 
@@ -122,9 +125,22 @@ export default function BulkSharePage() {
   const byUuid = useMemo(() => new Map((servers ?? []).map((s) => [s.uuid, s])), [servers]);
   const chosen = [...selected].map((uuid) => byUuid.get(uuid)).filter((s): s is ServerEntry => !!s);
   const toAdd = chosen.filter((s) => !s.target_permissions && s.can_add);
+  const toUpdate = chosen.filter((s) => !!s.target_permissions && s.can_update);
   const toRemove = chosen.filter((s) => !!s.target_permissions && s.can_remove);
   const selectable = (servers ?? []).filter((s) => statusOf(s).selectable);
   const allSelected = selectable.length > 0 && selectable.every((s) => selected.has(s.uuid));
+
+  // Ticking servers they're already on fills in their current permissions, as long as
+  // they're the same everywhere. Otherwise the picker starts empty.
+  const updateKey = toUpdate.map((s) => s.uuid).join(',');
+  const sameOnAll = useMemo(() => {
+    const sets = toUpdate.map((s) => [...(s.target_permissions ?? [])].sort().join(','));
+    return sets.length > 0 && sets.every((set) => set === sets[0]);
+  }, [updateKey, servers]);
+  useEffect(() => {
+    if (toUpdate.length === 0) return;
+    setPermissions(sameOnAll ? [...(toUpdate[0].target_permissions ?? [])] : []);
+  }, [updateKey]);
 
   const toggle = (uuid: string, on: boolean) =>
     setSelected((current) => {
@@ -162,6 +178,23 @@ export default function BulkSharePage() {
         captcha: token,
       });
       finish(data.results, 'Added');
+    } catch (err) {
+      addToast(httpErrorToHuman(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const update = async () => {
+    if (!person || toUpdate.length === 0) return;
+    setBusy('update');
+    try {
+      const { data } = await axiosInstance.post<{ results: Outcome[] }>(`${API}/update`, {
+        user: person.uuid,
+        servers: toUpdate.map((s) => s.uuid),
+        permissions,
+      });
+      finish(data.results, 'Updated');
     } catch (err) {
       addToast(httpErrorToHuman(err), 'error');
     } finally {
@@ -293,9 +326,35 @@ export default function BulkSharePage() {
                       <Text size='sm'>{server.owner}</Text>
                     </Table.Td>
                     <Table.Td>
-                      <Badge color={status.color} variant='light'>
-                        {status.label}
-                      </Badge>
+                      {server.target_permissions ? (
+                        <Popover position='bottom-start' withArrow shadow='md'>
+                          <Popover.Target>
+                            <UnstyledButton aria-label={`${person.username}'s permissions on ${server.name}`}>
+                              <Badge color={status.color} variant='light' style={{ cursor: 'pointer' }}>
+                                {status.label}
+                              </Badge>
+                            </UnstyledButton>
+                          </Popover.Target>
+                          <Popover.Dropdown>
+                            <Text size='xs' c='dimmed' mb='xs'>
+                              {person.username} on {server.name}
+                            </Text>
+                            {server.target_permissions.length === 0 ? (
+                              <Text size='sm'>No permissions</Text>
+                            ) : (
+                              <Stack gap={4} className='tb-bulk-share__perm-list'>
+                                {[...server.target_permissions].sort().map((permission) => (
+                                  <Code key={permission}>{permission}</Code>
+                                ))}
+                              </Stack>
+                            )}
+                          </Popover.Dropdown>
+                        </Popover>
+                      ) : (
+                        <Badge color={status.color} variant='light'>
+                          {status.label}
+                        </Badge>
+                      )}
                     </Table.Td>
                     <Table.Td>
                       {outcome &&
@@ -321,10 +380,21 @@ export default function BulkSharePage() {
             </Alert>
           )}
 
-          {toAdd.length > 0 && (
+          {(toAdd.length > 0 || toUpdate.length > 0) && (
             <div className='tb-bulk-share__permissions'>
+              {toUpdate.length > 1 && !sameOnAll && (
+                <Alert color='blue' mb='md'>
+                  {person.username} has different permissions on the servers you ticked. Choose the set they should have
+                  on all of them.
+                </Alert>
+              )}
               <PermissionSelector
-                label={`Permissions for ${person.username} on the ${toAdd.length} server${toAdd.length === 1 ? '' : 's'} you're adding them to`}
+                label={`Permissions for ${person.username} on ${[
+                  toAdd.length > 0 && `the ${plural(toAdd.length)} you're adding them to`,
+                  toUpdate.length > 0 && `the ${plural(toUpdate.length)} you're updating`,
+                ]
+                  .filter(Boolean)
+                  .join(' and ')}`}
                 permissionsMapType='serverPermissions'
                 permissions={availablePermissions.serverPermissions}
                 selectedPermissions={permissions}
@@ -345,6 +415,15 @@ export default function BulkSharePage() {
                 onClick={() => setConfirmRemove(true)}
               >
                 Remove from {toRemove.length}
+              </Button>
+              <Button
+                variant='light'
+                leftSection={<FontAwesomeIcon icon={faPen} />}
+                disabled={toUpdate.length === 0 || selected.size > MAX_BATCH || busy !== null}
+                loading={busy === 'update'}
+                onClick={update}
+              >
+                Update {toUpdate.length}
               </Button>
               <Button
                 leftSection={<FontAwesomeIcon icon={faPlus} />}

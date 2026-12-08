@@ -34,6 +34,8 @@ mod list {
         egg: String,
         /// You can add subusers here (`subusers.create`).
         can_add: bool,
+        /// You can change subusers' permissions here (`subusers.update`).
+        can_update: bool,
         /// You can remove subusers here (`subusers.delete`).
         can_remove: bool,
         /// Why nothing can be changed right now, e.g. "server is suspended".
@@ -111,6 +113,7 @@ mod list {
                 owner: server.owner.username.to_string(),
                 egg: server.egg.name.to_string(),
                 can_add: on_server.has_server_permission("subusers.create").is_ok(),
+                can_update: on_server.has_server_permission("subusers.update").is_ok(),
                 can_remove: on_server.has_server_permission("subusers.delete").is_ok(),
                 unavailable,
                 target_owns,
